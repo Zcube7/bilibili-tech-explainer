@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B 站是怎么运转的 · 播放、弹幕、动态、推荐的技术逻辑</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<nav class="topnav">
+  <a class="brand" href="#top">B 站是怎么运转的</a>
+  <a href="#play">播放</a>
+  <a href="#danmaku">弹幕</a>
+  <a href="#feed">动态</a>
+  <a href="#rec">推荐</a>
+  <a href="#comment">评论</a>
+  <a href="#patterns">套路</a>
+  <a href="#sources">资料</a>
+</nav>
+
+<header class="hero" id="top">
+  <h1>B 站是怎么运转的</h1>
+  <p class="sub">视频播放、弹幕、动态、推荐背后的技术逻辑 · 可以动手玩的图解</p>
+  <p class="legend">
+    <span class="tag off">官方</span> 出自 B 站技术团队公开文章
+    <span class="tag lab">实测</span> 2026-12-07 打开网页版实际看到的（未登录、海外线路）
+    <span class="tag toy">示意</span> 为讲清原理做的简化模型，数字不是 B 站的
+  </p>
+
+  <svg class="overview" viewBox="0 0 960 300" role="img" aria-label="全局流程">
+    <defs>
+      <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9aa5b1"/></marker>
+    </defs>
+    <g class="flow">
+      <path d="M150,70 H250" marker-end="url(#arr)"/>
+      <path d="M370,70 H470" marker-end="url(#arr)"/>
+      <path d="M590,70 C650,70 640,150 700,150" marker-end="url(#arr)"/>
+      <path d="M590,230 C650,230 640,160 700,160" marker-end="url(#arr)"/>
+      <path d="M150,230 H250" marker-end="url(#arr)"/>
+      <path d="M370,230 H470" marker-end="url(#arr)"/>
+      <path d="M820,150 C880,150 880,60 820,40" marker-end="url(#arr)" class="dash2"/>
+    </g>
+    <g class="nodes">
+      <a href="#play"><rect x="30" y="40" width="120" height="60" rx="12"/><text x="90" y="66">UP 主上传</text><text x="90" y="86" class="s">原始视频</text></a>
+      <a href="#play"><rect x="250" y="40" width="120" height="60" rx="12"/><text x="310" y="66">转码</text><text x="310" y="86" class="s">多清晰度 × 多编码</text></a>
+      <a href="#play"><rect x="470" y="40" width="120" height="60" rx="12"/><text x="530" y="66">存储 + CDN</text><text x="530" y="86" class="s">离你近的节点</text></a>
+      <a href="#feed"><rect x="30" y="200" width="120" height="60" rx="12"/><text x="90" y="226">发动态</text><text x="90" y="246" class="s">推给粉丝 / 等粉丝拉</text></a>
+      <a href="#rec"><rect x="250" y="200" width="120" height="60" rx="12"/><text x="310" y="226">首页推荐</text><text x="310" y="246" class="s">召回→排序→打散</text></a>
+      <a href="#rec"><rect x="470" y="200" width="120" height="60" rx="12"/><text x="530" y="226">你点进一个</text><text x="530" y="246" class="s">进入播放页</text></a>
+      <a href="#danmaku"><rect x="700" y="115" width="120" height="80" rx="12" class="hl"/><text x="760" y="146">播放页</text><text x="760" y="166" class="s">音视频分片 + 弹幕分片</text><text x="760" y="182" class="s">评论 · 相关推荐</text></a>
+      <text x="880" y="96" class="s note">你的观看、点赞、投币</text>
+      <text x="880" y="112" class="s note">回流给推荐</text>
+    </g>
+  </svg>
+</header>
+
+<main>
+
+<!-- ======================= 1. 播放 ======================= -->
+<section id="play" class="chapter">
+  <h2><span class="num">01</span>视频播放</h2>
+  <p class="lead">点开一个视频，浏览器不是下载「一个视频文件」。它先拿到一份清单（有哪些清晰度、哪些编码），再把画面和声音分成两条轨道，<b>看到哪里下载到哪里</b>，最后在浏览器里拼起来播放。</p>
+
+  <div class="card">
+    <h3>同一个清晰度，准备三份 <span class="tag lab">实测</span></h3>
+    <p>同一个视频、同一个清晰度，被转码成三种编码。新编码更省流量，但老设备解不了，所以三种都要备着，播放器按浏览器的解码能力选一种。</p>
+    <div id="codec-chart" class="codec-chart"></div>
+    <p class="note">数据来自一个知识区视频的页面内嵌播放信息。没登录时清晰度列表写着「4K、1080P+、1080P……」，实际只给了 480P 和 360P 的文件。</p>
+  </div>
+
+  <div class="card">
+    <h3>DASH：看到哪，下到哪 <span class="tag lab">实测</span> <span class="tag toy">示意</span></h3>
+    <p>每个清晰度的画面是<b>一个文件</b>，声音是另一个文件。文件开头有一小段「目录」（实测：第 0–914 字节是初始化信息，第 915–4182 字节是分段索引），播放器先读目录，就知道第几秒在第几个字节，然后用 HTTP Range 请求<b>一段一段地取</b>。</p>
+    <p>点 ▶ 开始播放；拖带宽滑块模拟网络变差；点上方时间条可以拖进度；也可以手动锁定清晰度。</p>
+    <div id="dash-sim" class="dash-sim"></div>
+    <p class="note">360P / 480P 的码率是实测的 AVC 码率，720P / 1080P 是示意值；分段长度 5 秒、缓冲目标 20 秒也是示意。模拟时间是真实时间的 3 倍速。</p>
+  </div>
+
+  <div class="card">
+    <h3>「秒开」：首帧时间从 4.8 秒压到 1.5 秒 <span class="tag off">官方</span></h3>
+    <p>2018 年初，首帧时间的 80 分位是 <b>4.8 秒</b>（当时日均 5.1 亿次播放）。他们把「点开 → 第一帧」拆成四段，每段打点、分别优化。点下面的按钮切换前后对比，点任一段看做了什么。</p>
+    <div id="waterfall" class="waterfall"></div>
+    <p class="note">各段长度为示意，官方只公布了总数：80 分位 4.8 秒 → 1.5 秒内，中位数小于 1 秒。</p>
+    <div class="callout lab">
+      <b>今天还这样吗？</b> 实测打开播放页，播放地址仍然直接写在 HTML 里（页面全局变量里就有完整的音视频轨道列表），没有单独请求播放地址的接口。S2 那项优化一直沿用到现在。
+    </div>
+  </div>
+</section>
+
+<!-- ======================= 2. 弹幕 ======================= -->
+<section id="danmaku" class="chapter">
+  <h2><span class="num">02</span>弹幕</h2>
+  <p class="lead">弹幕有三件事：<b>怎么画到屏幕上</b>、<b>怎么存、怎么取</b>，以及最容易被忽略的一件——<b>你看到的弹幕是被挑过的</b>。</p>
+
+  <div class="card">
+    <h3>弹幕怎么画到屏幕上 <span class="tag lab">实测</span></h3>
+    <p>网页版的弹幕不是画在 canvas 上，<b>每条弹幕都是一个页面元素</b>：绝对定位，CSS 变量里存着字号、颜色、要移动的距离和时长（实测一条约 8 秒），用 GPU 合成的 transform 做位移。所有滚动弹幕横穿屏幕的时间一样，所以<b>越长的跑得越快</b>。新弹幕要找一条「上一条尾巴已经进屏、而且自己追不上它」的轨道，找不到就只能丢掉。</p>
+    <div id="dm-stage-wrap"></div>
+  </div>
+
+  <div class="card">
+    <h3>6 分钟一片，按需取 <span class="tag off">官方</span> <span class="tag lab">实测</span></h3>
+    <p>弹幕按「视频 + 6 分钟分片」一次读一整片。打开视频只取第一片（实测打开后只发了 1 次弹幕分片请求），看到后面再取下一片。后台是三级缓存：接口级缓存 → 分片里有哪些弹幕 ID → 每条弹幕的内容。</p>
+    <div id="dm-seg"></div>
+  </div>
+
+  <div class="card">
+    <h3>弹幕池：按时间淘汰 vs 推荐系统挑选 <span class="tag off">官方</span> <span class="tag toy">示意</span></h3>
+    <p><b>老办法</b>：一个视频一个池子，按长度定上限（15 分钟视频 6000 条），满了按发送时间淘汰旧的。<b>新办法</b>：每 10 秒最多 1000 条，按模型打分淘汰。每条弹幕在发送时就把全部模型分算好（每条约 15–20 组分数）。官方数据：弹幕曝光提升约 30%；热门视频单个约 20 分钟的视频弹幕超过 100 万条，集中在开头。</p>
+    <p>下面用一批假弹幕模拟一个 15 分钟的视频：开头 30 秒集中「打卡」弹幕（质量低），9 分钟左右有个高能点，其余随时间变少。</p>
+    <div id="dm-pool"></div>
+  </div>
+
+  <div class="card">
+    <h3>直播弹幕：长连接实时广播 <span class="tag toy">示意</span></h3>
+    <p>点播弹幕能提前存好按片取，直播弹幕必须<b>实时推给房间里所有人</b>。参考开源实现 <a href="https://github.com/Terry-Mao/goim" target="_blank" rel="noopener">goim</a>（二手资料称 B 站直播弹幕用的就是它这套）：观众和「连接层」保持长连接，消息经过逻辑层和 Kafka，再由推送任务分发回每个连接节点。</p>
+    <div id="goim"></div>
+  </div>
+</section>
+
+<!-- ======================= 3. 动态 ======================= -->
+<section id="feed" class="chapter">
+  <h2><span class="num">03</span>动态（关注的人的 Feed 流）</h2>
+  <p class="lead">规模 <span class="tag off">官方</span>：日均综合页 PV 十亿级以上，近 30 种动态卡片，视频、图文、直播每天近亿次点击发生在动态里。核心难题只有一个：UP 主发了内容，<b>是推进每个粉丝的收件箱，还是等粉丝刷新时去拉？</b></p>
+
+  <div class="card">
+    <h3>推、拉、推拉结合 <span class="tag off">官方</span> <span class="tag toy">示意</span></h3>
+    <p>B 站现行方案：<b>大 UP 用拉，小 UP 用推</b>。切换模式，再点按钮看数据怎么流动。</p>
+    <div id="feed-sim"></div>
+  </div>
+
+  <div class="card">
+    <h3>算一笔账 <span class="tag toy">示意</span></h3>
+    <p>只数「写几次、读几次」，不算缓存。拖动滑块，看哪种模式在哪里吃亏（红色 = 三种里最贵）。</p>
+    <div id="feed-cost"></div>
+  </div>
+
+  <div class="card">
+    <h3>B 站走过的四步 <span class="tag off">官方</span></h3>
+    <div class="steps">
+      <div class="step"><b>① 纯拉</b><p>每次取 N 个关注的 UP，再去读各自的发件箱。读放大严重。</p></div>
+      <div class="step"><b>② 增量拉 + 收件箱快照</b><p>拉过的内容存进收件箱，下次只拉新的。问题：很久没登录、关注的 UP 更新超过 500 条时收件箱出现<b>断层</b>；消息投递失败就<b>丢动态</b>，重试也恢复不了，只能人工修数据。</p></div>
+      <div class="step"><b>③ 退回纯拉过渡</b><p>同时准备推拉结合的两样基础设施：全量粉丝列表、改造过的泰山 KV（B 站自研的 KV 存储）。</p></div>
+      <div class="step on"><b>④ 推拉结合（现行）</b><p>大 UP 拉、小 UP 推。也考虑过「活跃用户推、不活跃用户拉」，但活跃状态经常变，要不停补数据，太复杂。大 UP 的热点用本地缓存、多级缓存、主动检测热点来扛。</p></div>
+    </div>
+    <ul class="facts">
+      <li><b>关系链补偿</b>：刚关注一个小 UP，他之前的内容不在你的收件箱里，要补进来；取关要清掉。</li>
+      <li><b>收件箱只存可见内容</b>，减少断层；推送失败<b>重试就能恢复</b>。</li>
+      <li><b>能降级</b>：收件箱或推送出问题时自动退回纯拉。</li>
+      <li><b>缓存只存最新一截</b>：绝大多数人翻不过 20 页（约 400 条），所以只缓存最新若干条动态 ID；小红点最多显示 99，红点缓存存全量就够。</li>
+      <li><b>官方承认的遗留问题</b>：大 UP 发内容几乎没成本，常批量发低质内容刷屏；因为一个视频关注的 UP，平时发的内容未必是你感兴趣的。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ======================= 4. 推荐 ======================= -->
+<section id="rec" class="chapter">
+  <h2><span class="num">04</span>推荐</h2>
+  <p class="lead">B 站的搜索和推荐都是四级漏斗 <span class="tag off">官方</span>：<b>召回</b>（多条通道并行，从上亿稿件里快速捞出一小部分）→ <b>粗排</b>（简单模型快速砍）→ <b>精排</b>（复杂模型精细打分）→ <b>重排</b>（去重、打散、运营插入）。官方原话：召回的好坏「直接决定了搜推系统效果的上限」——没被召回的内容，后面排得再好也排不进来。</p>
+
+  <div class="card">
+    <h3>玩具推荐器 <span class="tag toy">示意</span></h3>
+    <p>左边点几个视频当作「你看过的」，看推荐怎么一步步算出来。通道和流程照官方文章搭，但打分公式、相似度都是玩具，不是 B 站的。</p>
+    <div id="rec-toy"></div>
+  </div>
+
+  <div class="card">
+    <h3>召回的三类通道 <span class="tag off">官方</span></h3>
+    <table class="tbl">
+      <tr><th>通道</th><th>原理</th><th>B 站的做法</th></tr>
+      <tr><td>文本召回</td><td>标题、描述、评论切词建倒排索引</td><td>主要用于搜索：「周杰伦演唱会」拆成两个词分别查再做运算</td></tr>
+      <tr><td>x2i（协同过滤）</td><td>离线算好「看了 A 的人也看 B」</td><td>拿你的观看足迹当起点，一次多达上千个；也有按标签、分区召回的</td></tr>
+      <tr><td>向量召回</td><td>用户和稿件变成同一空间的向量，找最近的</td><td>基于 faiss（IVF、HNSW 索引）</td></tr>
+    </table>
+    <ul class="facts">
+      <li><b>新稿件秒级进索引</b>：离线每天建全量索引，实时数据经 Kafka 增量写入、查询时合并，新视频不用等第二天。</li>
+      <li>每条通道单独监控「召回多少 → 进粗排多少 → 进精排多少」，能看出哪条通道有贡献；可以按通道降级，客户端还有兜底。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>排序看什么、你能调什么</h3>
+    <ul class="facts">
+      <li><span class="tag sec">二手</span> 精排模型细节 B 站没有公开。二手文章转述的算法公示：<b>正向</b> 播放、点赞、投币、收藏、关注、分享；<b>负向</b> 点踩、不感兴趣；综合排序后再去重、打散。网传的「作品权重×0.8 + 账号权重×0.2」是那篇文章作者自己举的例子，不是官方公式。</li>
+      <li><span class="tag lab">实测</span> 首页第一屏是<b>服务端直接渲染好的</b>，往下滚才请求更多推荐。推荐请求会带上「这是第几次刷新」「上一屏给你展示过哪些」，用来去重。页面里有 A/B 实验配置，前端日志也上报实验分组——首页一直在同时跑多组实验。</li>
+      <li><span class="tag off">官方</span> 2025-05 按网信办「信息茧房」治理要求，APP 里【设置 → 隐私权限设置 → 个性化内容推荐管理】可以看自己的偏好分布饼图、手动调节偏好（调过的内容带「按偏好调节推荐」标签）、「看看新的」、「恢复现状」。</li>
+      <li>推荐不只用在首页：<a href="#danmaku">弹幕</a>能不能被看到、<a href="#comment">热评</a>怎么排，背后也是召回加排序。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ======================= 5. 评论 ======================= -->
+<section id="comment" class="chapter">
+  <h2><span class="num">05</span>评论区</h2>
+  <p class="lead">热评排序的演进 <span class="tag off">官方</span>：按点赞数排 → 考虑点踩的<b>威尔逊置信区间</b> → <b>点赞率加时间衰减</b> → 多阶段策略平台（特征、召回规则、打分可以用公式也可以用模型）。</p>
+
+  <div class="card">
+    <h3>同一批评论，三种排法 <span class="tag toy">示意</span></h3>
+    <div id="cmt-rank"></div>
+  </div>
+
+  <div class="card">
+    <h3>评论系统的几个设计 <span class="tag off">官方</span></h3>
+    <ul class="facts">
+      <li><b>分层</b>：接入层（组织数据、对弱依赖降级、限流）· 基础服务层（原子操作，多级缓存、布隆过滤器、热点识别）· 异步任务层（写库、重建缓存）· 管理后台（Elasticsearch 搜索）。</li>
+      <li><b>楼层号必须在一个评论区内串行分配</b>，所以发评论走消息队列、按评论区分片保证顺序。</li>
+      <li>存储从分库分表的 MySQL 迁到 TiDB；Redis 有序集合存排序索引（按楼层、按点赞……）。</li>
+      <li>2020 年一次流量冲击后，写路径改成合并计数、批量写，<b>热门评论区写入能力提升 10 倍以上</b>。热点用滑动窗口 + LFU 识别，在接入层用本地缓存扛。</li>
+      <li>违规评论必须在所有缓存里都隐藏，审核操作的优先级高于普通操作，不能被覆盖。</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ======================= 6. 套路 ======================= -->
+<section id="patterns" class="chapter">
+  <h2><span class="num">06</span>反复出现的几个套路</h2>
+  <div class="grid3">
+    <div class="pcard"><b>读多写少 → 多级缓存</b><p>而且只缓存最新、最热的部分：弹幕三级缓存、动态只缓存最新约 400 条、评论本地热点缓存。</p></div>
+    <div class="pcard"><b>头部效应决定优化方向</b><p>4% 的视频占 80% 以上播放 → 预取热门；大 UP 粉丝太多 → 走拉；热门评论区 → 单独扛。</p></div>
+    <div class="pcard"><b>写路径异步化</b><p>发弹幕、评论、动态，先落库或进队列，后台任务再通过数据库变更日志或 Kafka 去推送、建索引、同步给推荐。</p></div>
+    <div class="pcard"><b>一切都能降级</b><p>弹幕新系统挂了退回老系统；推拉结合退回纯拉；召回按通道降级；评论对弱依赖熔断。</p></div>
+    <div class="pcard"><b>自研泰山 KV 当底座</b><p>弹幕、动态、评论的文章里都出现了它。</p></div>
+    <div class="pcard"><b>「看到什么」都是挑过的</b><p>首页推荐、弹幕、热评，背后都是召回加排序。</p></div>
+  </div>
+</section>
+
+<!-- ======================= 7. 资料 ======================= -->
+<section id="sources" class="chapter">
+  <h2><span class="num">07</span>资料来源</h2>
+  <ul class="src">
+    <li><span class="tag off">官方</span> <a href="https://www.bilibili.com/opus/316069138693788728" target="_blank" rel="noopener">B 站的视频体验进化之路</a>（2019-11，秒开四阶段）</li>
+    <li><span class="tag off">官方</span> <a href="https://www.6aiq.com/article/1669350720155" target="_blank" rel="noopener">百亿数据个性化推荐：弹幕工程架构演进</a>（2022-11，转载）</li>
+    <li><span class="tag off">官方</span> <a href="https://blog.itpub.net/28285180/viewspace-2969242/" target="_blank" rel="noopener">哔哩哔哩动态业务架构演进</a>（2023-08，转载）</li>
+    <li><span class="tag off">官方</span> <a href="https://www.bilibili.com/opus/1019556520899117064" target="_blank" rel="noopener">B站搜推大规模召回系统工程实践</a>（2025-01）</li>
+    <li><span class="tag off">官方</span> <a href="https://www.bilibili.com/read/cv20346888/" target="_blank" rel="noopener">B站评论系统架构设计</a></li>
+    <li><span class="tag off">官方</span> <a href="https://blog.csdn.net/bilibili_TC/article/details/144434875" target="_blank" rel="noopener">B站评论系统的多级存储架构</a></li>
+    <li><span class="tag off">官方</span> <a href="https://www.bilibili.com/opus/1069028574153932809" target="_blank" rel="noopener">哔哩哔哩个性化内容推荐算法新功能介绍</a>（2025-05）</li>
+    <li><span class="tag sec">二手</span> <a href="https://www.woshipm.com/ai/5851759.html" target="_blank" rel="noopener">B站的推荐算法机制大揭秘</a>（算法公示解读，公式部分不是官方的）</li>
+    <li><span class="tag sec">二手</span> <a href="https://cloud.tencent.com/developer/article/1679213" target="_blank" rel="noopener">bilibili 架构师</a>（goim 与直播弹幕）</li>
+    <li>开源：<a href="https://github.com/bilibili/flv.js" target="_blank" rel="noopener">flv.js</a> · <a href="https://github.com/bilibili/ijkplayer" target="_blank" rel="noopener">ijkplayer</a> · <a href="https://github.com/bilibili/DanmakuFlameMaster" target="_blank" rel="noopener">DanmakuFlameMaster</a> · <a href="https://github.com/Terry-Mao/goim" target="_blank" rel="noopener">goim</a> · <a href="https://github.com/go-kratos/kratos" target="_blank" rel="noopener">kratos</a> · <a href="https://github.com/DIYgod/DPlayer" target="_blank" rel="noopener">DPlayer</a></li>
+  </ul>
+  <p class="note">关于接口文档：之前最全的第三方接口整理 bilibili-API-collect 在 2026-01-28 收到 B 站律所律师函后已删除全部内容。本页只讲架构思路，不涉及具体接口参数和签名算法。</p>
+</section>
+
+</main>
+
+<footer>文字版学习笔记：<a href="docs/NOTES.md">docs/NOTES.md</a></footer>
+
+<script src="js/model.js"></script>
+<script src="js/util.js"></script>
+<script src="js/ch-play.js"></script>
+<script src="js/ch-danmaku.js"></script>
+<script src="js/ch-feed.js"></script>
+<script src="js/ch-rec.js"></script>
+<script src="js/ch-comment.js"></script>
+</body>
+</html>
